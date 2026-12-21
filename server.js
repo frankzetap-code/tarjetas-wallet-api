@@ -120,6 +120,7 @@ async function ensureLoyaltyClass(classId, biz) {
     throw new Error(`loyaltyClass ${res.status}: ${text}`);
   }
 }
+
 function signWalletSaveUrl(classId, objectId, card, biz) {
   if (!SA_EMAIL || !PRIVATE_KEY || !ISSUER_ID) {
     throw new Error('Faltan credenciales de Google Wallet en Render');
@@ -364,21 +365,33 @@ app.post('/api/biz/promotions', requireAuth('biz'), async (req, res) => {
       .select('id')
       .eq('business_id', req.user.bizId);
 
+    let notified = 0;
+    const skipped = [];
+
     for (const c of cards || []) {
       const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
-      await patchWalletObject(objectId, {
-        messages: [
-          {
-            header: title,
-            body,
-            id: promo.id,
-            messageType: 'TEXT_AND_NOTIFY'
-          }
-        ]
-      });
+      try {
+        await patchWalletObject(objectId, {
+          messages: [
+            {
+              header: title,
+              body,
+              id: promo.id,
+              messageType: 'TEXT_AND_NOTIFY'
+            }
+          ]
+        });
+        notified += 1;
+      } catch (err) {
+        if (String(err.message || '').includes('404')) {
+          skipped.push(c.id);
+          continue;
+        }
+        throw err;
+      }
     }
 
-    res.json({ ok: true, promo, notified: (cards || []).length });
+    res.json({ ok: true, promo, notified, skipped });
   } catch (err) {
     console.error('Error promotions:', err);
     res.status(500).json({ error: err.message || 'Error enviando promoción' });
@@ -402,13 +415,25 @@ app.patch('/api/biz/location', requireAuth('biz'), async (req, res) => {
       .select('id')
       .eq('business_id', req.user.bizId);
 
+    let updated = 0;
+    const skipped = [];
+
     for (const c of cards || []) {
       const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
-      await patchWalletObject(objectId, {
-        locations: [{ latitude: Number(lat), longitude: Number(lng) }]
-      });
+      try {
+        await patchWalletObject(objectId, {
+          locations: [{ latitude: Number(lat), longitude: Number(lng) }]
+        });
+        updated += 1;
+      } catch (err) {
+        if (String(err.message || '').includes('404')) {
+          skipped.push(c.id);
+          continue;
+        }
+        throw err;
+      }
     }
-    res.json({ ok: true, business: data });
+    res.json({ ok: true, business: data, updated, skipped });
   } catch (err) {
     console.error('Error location:', err);
     res.status(500).json({ error: err.message || 'Error actualizando ubicación' });
