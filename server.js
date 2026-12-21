@@ -88,6 +88,7 @@ async function ensureLoyaltyClass(classId, biz) {
     id: classId,
     issuerName: name,
     programName: name,
+    reviewStatus: 'UNDER_REVIEW',
     programLogo: {
       sourceUri: { uri: logoUrl },
       contentDescription: { defaultValue: { language: 'es-419', value: name } }
