@@ -73,7 +73,9 @@ async function getGoogleAccessToken() {
 async function ensureLoyaltyClass(classId, biz) {
   const accessToken = await getGoogleAccessToken();
   const baseUrl = 'https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass';
-  const check = await fetch(`${baseUrl}/${encodeURIComponent(classId)}`, {
+  const classUrl = `${baseUrl}/${encodeURIComponent(classId)}`;
+
+  const check = await fetch(classUrl, {
     headers: { Authorization: `Bearer ${accessToken}` }
   });
   if (check.ok) return;
@@ -83,17 +85,25 @@ async function ensureLoyaltyClass(classId, biz) {
     throw new Error('Configura WALLET_LOGO_URL con una URL HTTPS directa a PNG/JPG');
   }
 
-  const name = (biz?.name || 'Racha SaaS').slice(0, 40);
+  const name = (biz?.name || 'Racha SaaS').trim().slice(0, 40);
   const body = {
     id: classId,
     issuerName: name,
     programName: name,
+    localizedIssuerName: {
+      defaultValue: { language: 'es-419', value: name }
+    },
+    localizedProgramName: {
+      defaultValue: { language: 'es-419', value: name }
+    },
     reviewStatus: 'UNDER_REVIEW',
     programLogo: {
       sourceUri: { uri: logoUrl },
       contentDescription: { defaultValue: { language: 'es-419', value: name } }
     }
   };
+
+  console.log('CREATING_LOYALTY_CLASS:', { classId, logoUrl, reviewStatus: body.reviewStatus });
 
   const res = await fetch(baseUrl, {
     method: 'POST',
