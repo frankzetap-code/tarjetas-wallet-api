@@ -17,7 +17,7 @@ const supabase = createClient(
 const JWT_SECRET = process.env.JWT_SECRET || 'cambia-esto-en-render';
 const ISSUER_ID = process.env.GOOGLE_ISSUER_ID;
 const SA_EMAIL = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || process.env.GOOGLE_CLIENT_EMAIL;
-const PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
+const PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n').trim();
 
 // ---------- MIDDLEWARE AUTH ----------
 function requireAuth(role) {
@@ -39,57 +39,10 @@ function requireAuth(role) {
 }
 
 // ---------- GOOGLE WALLET HELPERS ----------
-function signWalletSaveUrl(classId, objectId, card, biz) {
-  if (!SA_EMAIL || !PRIVATE_KEY || !ISSUER_ID) {
-    throw new Error('Faltan credenciales de Google Wallet en Render');
-  }
-
-  const payload = {
-    iss: SA_EMAIL,
-    aud: 'google',
-    typ: 'savetowallet',
-    iat: Math.floor(Date.now() / 1000),
-    origins: ['https://sechdigital.netlify.app'],
-    payload: {
-      loyaltyClasses: [
-        {
-          id: classId,
-          issuerName: biz.name || 'Racha SaaS',
-          programName: biz.name || 'Tarjeta de Fidelidad',
-          reviewStatus: 'UNDER_REVIEW'
-        }
-      ],
-      loyaltyObjects: [
-        {
-          id: objectId,
-          classId,
-          state: 'ACTIVE',
-          accountId: card.id,
-          accountName: card.customer_name || 'Cliente',
-          loyaltyPoints: {
-            balance: { int: card.stamps || 0 },
-            label: 'Sellos'
-          },
-          textModulesData: [
-            {
-              header: 'Premio',
-              body: biz.reward || '1 Producto Gratis',
-              id: 'reward'
-            }
-          ],
-          locations:
-            biz.lat && biz.lng
-              ? [{ latitude: Number(biz.lat), longitude: Number(biz.lng) }]
-              : undefined
-        }
-      ]
-    }
-  };
-
-  const token = jwt.sign(payload, PRIVATE_KEY, { algorithm: 'RS256' });
-  return `https://pay.google.com/gp/v/save/${token}`;
-}
 async function getGoogleAccessToken() {
+  if (!SA_EMAIL || !PRIVATE_KEY) {
+    throw new Error('Faltan SA_EMAIL o PRIVATE_KEY en Render');
+  }
   const now = Math.floor(Date.now() / 1000);
   const assertion = jwt.sign(
     {
@@ -111,13 +64,96 @@ async function getGoogleAccessToken() {
     })
   });
   const data = await r.json();
+  if (!r.ok || !data.access_token) {
+    throw new Error(`Error OAuth Google: ${JSON.stringify(data)}`);
+  }
   return data.access_token;
+}
+
+async function ensureLoyaltyClass(classId, biz) {
+  const accessToken = await getGoogleAccessToken();
+  const url = `https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass/${encodeURIComponent(classId)}`;
+
+  const check = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  });
+  if (check.ok) return;
+
+  const body = {
+    id: classId,
+    issuerName: biz.name || 'Racha SaaS',
+    programName: biz.name || 'Tarjeta de Fidelidad',
+    localizedIssuerName: {
+      defaultValue: { language: 'es-419', value: biz.name || 'Racha SaaS' }
+    },
+    localizedProgramName: {
+      defaultValue: { language: 'es-419', value: biz.name || 'Tarjeta de Fidelidad' }
+    },
+    reviewStatus: 'UNDER_REVIEW'
+  };
+
+  const createRes = await fetch('https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+
+  if (!createRes.ok) {
+    const errText = await createRes.text();
+    throw new Error(`Error creando loyaltyClass: ${errText}`);
+  }
+}
+
+function signWalletSaveUrl(classId, objectId, card, biz) {
+  if (!SA_EMAIL || !PRIVATE_KEY || !ISSUER_ID) {
+    throw new Error('Faltan credenciales de Google Wallet en Render');
+  }
+
+  const loyaltyObject = {
+    id: objectId,
+    classId,
+    state: 'ACTIVE',
+    accountId: card.id,
+    accountName: card.customer_name || 'Cliente',
+    loyaltyPoints: {
+      balance: { int: card.stamps || 0 },
+      label: 'Sellos'
+    },
+    textModulesData: [
+      {
+        header: 'Premio',
+        body: biz.reward || '1 Producto Gratis',
+        id: 'reward'
+      }
+    ]
+  };
+
+  if (biz.lat && biz.lng) {
+    loyaltyObject.locations = [{ latitude: Number(biz.lat), longitude: Number(biz.lng) }];
+  }
+
+  const payload = {
+    iss: SA_EMAIL,
+    aud: 'google',
+    typ: 'savetowallet',
+    iat: Math.floor(Date.now() / 1000),
+    origins: ['https://sechdigital.netlify.app'],
+    payload: {
+      loyaltyObjects: [loyaltyObject]
+    }
+  };
+
+  const token = jwt.sign(payload, PRIVATE_KEY, { algorithm: 'RS256' });
+  return `https://pay.google.com/gp/v/save/${token}`;
 }
 
 async function patchWalletObject(objectId, patchBody) {
   const accessToken = await getGoogleAccessToken();
   const url = `https://walletobjects.googleapis.com/walletobjects/v1/loyaltyObject/${encodeURIComponent(objectId)}`;
-  await fetch(url, {
+  const r = await fetch(url, {
     method: 'PATCH',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -125,6 +161,10 @@ async function patchWalletObject(objectId, patchBody) {
     },
     body: JSON.stringify(patchBody)
   });
+  if (!r.ok) {
+    const errText = await r.text();
+    throw new Error(`Error PATCH Wallet: ${errText}`);
+  }
 }
 
 // ---------- 1. LOGIN SUPER ADMIN ----------
@@ -199,142 +239,167 @@ app.post('/api/biz/login', async (req, res) => {
 
 // ---------- 3. ALTA DE CLIENTE POR QR + GOOGLE WALLET ----------
 app.post('/api/public/join/:slug', async (req, res) => {
-  const { customer_name } = req.body;
-  const { data: biz } = await supabase
-    .from('businesses')
-    .select('*')
-    .eq('slug', req.params.slug)
-    .single();
-  if (!biz) return res.status(404).json({ error: 'Negocio no encontrado' });
+  try {
+    const { customer_name } = req.body;
+    const { data: biz } = await supabase
+      .from('businesses')
+      .select('*')
+      .eq('slug', req.params.slug)
+      .single();
+    if (!biz) return res.status(404).json({ error: 'Negocio no encontrado' });
 
-  const { data: card, error } = await supabase
-    .from('cards')
-    .insert({ business_id: biz.id, customer_name, stamps: 0 })
-    .select()
-    .single();
-  if (error) return res.status(500).json({ error: error.message });
+    const { data: card, error } = await supabase
+      .from('cards')
+      .insert({ business_id: biz.id, customer_name, stamps: 0 })
+      .select()
+      .single();
+    if (error) return res.status(500).json({ error: error.message });
 
-  const classId = `${ISSUER_ID}.racha_${biz.id.replace(/-/g, '')}`;
-  const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
-  const saveUrl = signWalletSaveUrl(classId, objectId, card, biz);
+    const classId = `${ISSUER_ID}.racha_${biz.id.replace(/-/g, '')}`;
+    const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
 
-  res.json({ card, saveUrl });
+    await ensureLoyaltyClass(classId, biz);
+    const saveUrl = signWalletSaveUrl(classId, objectId, card, biz);
+
+    res.json({ card, saveUrl });
+  } catch (err) {
+    console.error('Error join:', err);
+    res.status(500).json({ error: err.message || 'Error generando pase' });
+  }
 });
 
 // ---------- 4. QR DE VISITA (CON PIN DE CAJA ANTI-FRAUDE) ----------
 app.post('/api/biz/stamp', requireAuth('biz'), async (req, res) => {
-  const { card_id, staff_pin } = req.body;
-  const { data: biz } = await supabase
-    .from('businesses')
-    .select('*')
-    .eq('id', req.user.bizId)
-    .single();
-  if (!biz || biz.staff_pin !== staff_pin) {
-    return res.status(403).json({ error: 'PIN de caja incorrecto' });
+  try {
+    const { card_id, staff_pin } = req.body;
+    const { data: biz } = await supabase
+      .from('businesses')
+      .select('*')
+      .eq('id', req.user.bizId)
+      .single();
+    if (!biz || biz.staff_pin !== staff_pin) {
+      return res.status(403).json({ error: 'PIN de caja incorrecto' });
+    }
+
+    const { data: card } = await supabase
+      .from('cards')
+      .select('*')
+      .eq('id', card_id)
+      .eq('business_id', biz.id)
+      .single();
+    if (!card) return res.status(404).json({ error: 'Tarjeta no encontrada' });
+
+    const newStamps = (card.stamps || 0) + 1;
+    const tokenUsed = crypto.randomBytes(8).toString('hex');
+
+    await supabase.from('cards').update({ stamps: newStamps }).eq('id', card.id);
+    await supabase.from('visits').insert({
+      business_id: biz.id,
+      card_id: card.id,
+      token_used: tokenUsed
+    });
+
+    const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
+    await patchWalletObject(objectId, {
+      loyaltyPoints: { balance: { int: newStamps }, label: 'Sellos' }
+    });
+
+    res.json({ ok: true, stamps: newStamps, rewardReady: newStamps >= 10 });
+  } catch (err) {
+    console.error('Error stamp:', err);
+    res.status(500).json({ error: err.message || 'Error sumando sello' });
   }
-
-  const { data: card } = await supabase
-    .from('cards')
-    .select('*')
-    .eq('id', card_id)
-    .eq('business_id', biz.id)
-    .single();
-  if (!card) return res.status(404).json({ error: 'Tarjeta no encontrada' });
-
-  const newStamps = (card.stamps || 0) + 1;
-  const tokenUsed = crypto.randomBytes(8).toString('hex');
-
-  await supabase.from('cards').update({ stamps: newStamps }).eq('id', card.id);
-  await supabase.from('visits').insert({
-    business_id: biz.id,
-    card_id: card.id,
-    token_used: tokenUsed
-  });
-
-  // Actualiza el pase en Google Wallet
-  const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
-  await patchWalletObject(objectId, {
-    loyaltyPoints: { balance: { int: newStamps }, label: 'Sellos' }
-  });
-
-  res.json({ ok: true, stamps: newStamps, rewardReady: newStamps >= 10 });
 });
 
 // Canjear premio (resetea a 0)
 app.post('/api/biz/redeem', requireAuth('biz'), async (req, res) => {
-  const { card_id } = req.body;
-  const { data: card } = await supabase
-    .from('cards')
-    .update({ stamps: 0 })
-    .eq('id', card_id)
-    .eq('business_id', req.user.bizId)
-    .select()
-    .single();
-  if (!card) return res.status(404).json({ error: 'Tarjeta no encontrada' });
+  try {
+    const { card_id } = req.body;
+    const { data: card } = await supabase
+      .from('cards')
+      .update({ stamps: 0 })
+      .eq('id', card_id)
+      .eq('business_id', req.user.bizId)
+      .select()
+      .single();
+    if (!card) return res.status(404).json({ error: 'Tarjeta no encontrada' });
 
-  const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
-  await patchWalletObject(objectId, {
-    loyaltyPoints: { balance: { int: 0 }, label: 'Sellos' }
-  });
-  res.json({ ok: true, stamps: 0 });
+    const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
+    await patchWalletObject(objectId, {
+      loyaltyPoints: { balance: { int: 0 }, label: 'Sellos' }
+    });
+    res.json({ ok: true, stamps: 0 });
+  } catch (err) {
+    console.error('Error redeem:', err);
+    res.status(500).json({ error: err.message || 'Error canjeando premio' });
+  }
 });
 
 // ---------- 5. PROMOCIONES / NOTIFICACIONES EN WALLET ----------
 app.post('/api/biz/promotions', requireAuth('biz'), async (req, res) => {
-  const { title, body, expires_at } = req.body;
-  const { data: promo, error } = await supabase
-    .from('promotions')
-    .insert({ business_id: req.user.bizId, title, body, expires_at })
-    .select()
-    .single();
-  if (error) return res.status(500).json({ error: error.message });
+  try {
+    const { title, body, expires_at } = req.body;
+    const { data: promo, error } = await supabase
+      .from('promotions')
+      .insert({ business_id: req.user.bizId, title, body, expires_at })
+      .select()
+      .single();
+    if (error) return res.status(500).json({ error: error.message });
 
-  // Enviar mensaje a todos los pases de ese negocio en Google Wallet
-  const { data: cards } = await supabase
-    .from('cards')
-    .select('id')
-    .eq('business_id', req.user.bizId);
+    const { data: cards } = await supabase
+      .from('cards')
+      .select('id')
+      .eq('business_id', req.user.bizId);
 
-  for (const c of cards || []) {
-    const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
-    await patchWalletObject(objectId, {
-      messages: [
-        {
-          header: title,
-          body,
-          id: promo.id,
-          messageType: 'TEXT_AND_NOTIFY'
-        }
-      ]
-    });
+    for (const c of cards || []) {
+      const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
+      await patchWalletObject(objectId, {
+        messages: [
+          {
+            header: title,
+            body,
+            id: promo.id,
+            messageType: 'TEXT_AND_NOTIFY'
+          }
+        ]
+      });
+    }
+
+    res.json({ ok: true, promo, notified: (cards || []).length });
+  } catch (err) {
+    console.error('Error promotions:', err);
+    res.status(500).json({ error: err.message || 'Error enviando promoción' });
   }
-
-  res.json({ ok: true, promo, notified: (cards || []).length });
 });
 
 // ---------- 6. UBICACIÓN DEL NEGOCIO (GEOFENCING EN WALLET) ----------
 app.patch('/api/biz/location', requireAuth('biz'), async (req, res) => {
-  const { lat, lng, radius_meters } = req.body;
-  const { data, error } = await supabase
-    .from('businesses')
-    .update({ lat, lng, radius_meters: radius_meters || 150 })
-    .eq('id', req.user.bizId)
-    .select()
-    .single();
-  if (error) return res.status(500).json({ error: error.message });
+  try {
+    const { lat, lng, radius_meters } = req.body;
+    const { data, error } = await supabase
+      .from('businesses')
+      .update({ lat, lng, radius_meters: radius_meters || 150 })
+      .eq('id', req.user.bizId)
+      .select()
+      .single();
+    if (error) return res.status(500).json({ error: error.message });
 
-  const { data: cards } = await supabase
-    .from('cards')
-    .select('id')
-    .eq('business_id', req.user.bizId);
+    const { data: cards } = await supabase
+      .from('cards')
+      .select('id')
+      .eq('business_id', req.user.bizId);
 
-  for (const c of cards || []) {
-    const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
-    await patchWalletObject(objectId, {
-      locations: [{ latitude: Number(lat), longitude: Number(lng) }]
-    });
+    for (const c of cards || []) {
+      const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
+      await patchWalletObject(objectId, {
+        locations: [{ latitude: Number(lat), longitude: Number(lng) }]
+      });
+    }
+    res.json({ ok: true, business: data });
+  } catch (err) {
+    console.error('Error location:', err);
+    res.status(500).json({ error: err.message || 'Error actualizando ubicación' });
   }
-  res.json({ ok: true, business: data });
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('Racha API lista'));
