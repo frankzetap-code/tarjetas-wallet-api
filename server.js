@@ -79,47 +79,53 @@ async function ensureLoyaltyClass(classId, biz) {
   });
   if (check.ok) return;
 
-  const logoUrl =
-    process.env.WALLET_LOGO_URL ||
-    biz.logo_url ||
-    'https://sechdigital.netlify.app/logo.png';
+  const rawLogo = (process.env.WALLET_LOGO_URL || biz.logo_url || '').trim();
+  const isValidHttpsImage =
+    /^https:\/\/.+/i.test(rawLogo) && !rawLogo.includes('share.google');
+
+  if (!isValidHttpsImage) {
+    throw new Error(
+      `WALLET_LOGO_URL inválida ("${rawLogo}"). Debe ser una URL HTTPS directa a un PNG/JPG.`
+    );
+  }
+
+  const businessName = (biz.name || 'Racha SaaS').slice(0, 50);
 
   const body = {
     id: classId,
-    issuerName: biz.name || 'Racha SaaS',
-    programName: biz.name || 'Tarjeta de Fidelidad',
+    issuerName: businessName,
+    programName: businessName,
     localizedIssuerName: {
-      defaultValue: { language: 'es-419', value: biz.name || 'Racha SaaS' }
+      defaultValue: { language: 'es-419', value: businessName }
     },
     localizedProgramName: {
-      defaultValue: { language: 'es-419', value: biz.name || 'Tarjeta de Fidelidad' }
+      defaultValue: { language: 'es-419', value: businessName }
     },
     programLogo: {
-      sourceUri: {
-        uri: logoUrl
-      },
+      sourceUri: { uri: rawLogo },
       contentDescription: {
-        defaultValue: { language: 'es-419', value: biz.name || 'Logo' }
+        defaultValue: { language: 'es-419', value: businessName }
       }
-    },
-    reviewStatus: 'UNDER_REVIEW'
+    }
   };
 
-  const createRes = await fetch('https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
+  const createRes = await fetch(
+    'https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body)
+    }
+  );
 
   if (!createRes.ok) {
     const errText = await createRes.text();
-    throw new Error(`Error creando loyaltyClass: ${errText}`);
+    throw new Error(`Error creando loyaltyClass (${rawLogo}): ${errText}`);
   }
 }
-
 function signWalletSaveUrl(classId, objectId, card, biz) {
   if (!SA_EMAIL || !PRIVATE_KEY || !ISSUER_ID) {
     throw new Error('Faltan credenciales de Google Wallet en Render');
