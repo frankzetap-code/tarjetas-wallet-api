@@ -72,58 +72,41 @@ async function getGoogleAccessToken() {
 
 async function ensureLoyaltyClass(classId, biz) {
   const accessToken = await getGoogleAccessToken();
-  const url = `https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass/${encodeURIComponent(classId)}`;
-
-  const check = await fetch(url, {
+  const baseUrl = 'https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass';
+  const check = await fetch(`${baseUrl}/${encodeURIComponent(classId)}`, {
     headers: { Authorization: `Bearer ${accessToken}` }
   });
   if (check.ok) return;
 
-  const rawLogo = (process.env.WALLET_LOGO_URL || biz.logo_url || '').trim();
-  const isValidHttpsImage =
-    /^https:\/\/.+/i.test(rawLogo) && !rawLogo.includes('share.google');
-
-  if (!isValidHttpsImage) {
-    throw new Error(
-      `WALLET_LOGO_URL inválida ("${rawLogo}"). Debe ser una URL HTTPS directa a un PNG/JPG.`
-    );
+  const logoUrl = (process.env.WALLET_LOGO_URL || '').trim();
+  if (!logoUrl.startsWith('https://')) {
+    throw new Error('Configura WALLET_LOGO_URL con una URL HTTPS directa a PNG/JPG');
   }
 
-  const businessName = (biz.name || 'Racha SaaS').slice(0, 50);
-
+  const name = (biz?.name || 'Racha SaaS').slice(0, 40);
   const body = {
     id: classId,
-    issuerName: businessName,
-    programName: businessName,
-    localizedIssuerName: {
-      defaultValue: { language: 'es-419', value: businessName }
-    },
-    localizedProgramName: {
-      defaultValue: { language: 'es-419', value: businessName }
-    },
+    issuerName: name,
+    programName: name,
     programLogo: {
-      sourceUri: { uri: rawLogo },
-      contentDescription: {
-        defaultValue: { language: 'es-419', value: businessName }
-      }
+      sourceUri: { uri: logoUrl },
+      contentDescription: { defaultValue: { language: 'es-419', value: name } }
     }
   };
 
-  const createRes = await fetch(
-    'https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body)
-    }
-  );
+  const res = await fetch(baseUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
 
-  if (!createRes.ok) {
-    const errText = await createRes.text();
-    throw new Error(`Error creando loyaltyClass (${rawLogo}): ${errText}`);
+  const text = await res.text();
+  if (!res.ok) {
+    console.error('LOYALTY_CLASS_RAW_ERROR:', res.status, text);
+    throw new Error(`loyaltyClass ${res.status}: ${text}`);
   }
 }
 function signWalletSaveUrl(classId, objectId, card, biz) {
