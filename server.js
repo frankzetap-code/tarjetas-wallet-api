@@ -16,7 +16,7 @@ const supabase = createClient(
 
 const JWT_SECRET = process.env.JWT_SECRET || 'cambia-esto-en-render';
 const ISSUER_ID = process.env.GOOGLE_ISSUER_ID;
-const SA_EMAIL = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
+const SA_EMAIL = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || process.env.GOOGLE_CLIENT_EMAIL;
 const PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
 
 // ---------- MIDDLEWARE AUTH ----------
