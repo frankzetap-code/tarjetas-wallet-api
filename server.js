@@ -352,10 +352,22 @@ app.post('/api/biz/redeem', requireAuth('biz'), async (req, res) => {
 // ---------- 5. PROMOCIONES / NOTIFICACIONES EN WALLET ----------
 app.post('/api/biz/promotions', requireAuth('biz'), async (req, res) => {
   try {
-    const { title, body, expires_at } = req.body;
+    const safeTitle = String(req.body?.title || '').trim();
+    const safeBody = String(req.body?.body || '').trim();
+    const expiresAt = req.body?.expires_at ? String(req.body.expires_at).trim() : null;
+
+    if (!safeTitle || !safeBody) {
+      return res.status(400).json({ error: 'Título y mensaje del anuncio son obligatorios' });
+    }
+
     const { data: promo, error } = await supabase
       .from('promotions')
-      .insert({ business_id: req.user.bizId, title, body, expires_at })
+      .insert({
+        business_id: req.user.bizId,
+        title: safeTitle,
+        body: safeBody,
+        expires_at: expiresAt || null
+      })
       .select()
       .single();
     if (error) return res.status(500).json({ error: error.message });
@@ -365,6 +377,19 @@ app.post('/api/biz/promotions', requireAuth('biz'), async (req, res) => {
       .select('id')
       .eq('business_id', req.user.bizId);
 
+    const messageObj = {
+      header: safeTitle.slice(0, 50),
+      body: safeBody.slice(0, 200),
+      id: String(promo.id).replace(/[^a-zA-Z0-9._-]/g, '_'),
+      messageType: 'TEXT_AND_NOTIFY'
+    };
+
+    if (expiresAt && !Number.isNaN(Date.parse(expiresAt))) {
+      messageObj.displayInterval = {
+        end: { date: new Date(expiresAt).toISOString() }
+      };
+    }
+
     let notified = 0;
     const skipped = [];
 
@@ -372,14 +397,7 @@ app.post('/api/biz/promotions', requireAuth('biz'), async (req, res) => {
       const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
       try {
         await patchWalletObject(objectId, {
-          messages: [
-            {
-              header: title,
-              body,
-              id: promo.id,
-              messageType: 'TEXT_AND_NOTIFY'
-            }
-          ]
+          messages: [messageObj]
         });
         notified += 1;
       } catch (err) {
