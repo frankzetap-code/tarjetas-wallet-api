@@ -40,12 +40,25 @@ function requireAuth(role) {
 
 // ---------- GOOGLE WALLET HELPERS ----------
 function signWalletSaveUrl(classId, objectId, card, biz) {
+  if (!SA_EMAIL || !PRIVATE_KEY || !ISSUER_ID) {
+    throw new Error('Faltan credenciales de Google Wallet en Render');
+  }
+
   const payload = {
     iss: SA_EMAIL,
     aud: 'google',
     typ: 'savetowallet',
     iat: Math.floor(Date.now() / 1000),
+    origins: ['https://sechdigital.netlify.app'],
     payload: {
+      loyaltyClasses: [
+        {
+          id: classId,
+          issuerName: biz.name || 'Racha SaaS',
+          programName: biz.name || 'Tarjeta de Fidelidad',
+          reviewStatus: 'UNDER_REVIEW'
+        }
+      ],
       loyaltyObjects: [
         {
           id: objectId,
@@ -72,10 +85,10 @@ function signWalletSaveUrl(classId, objectId, card, biz) {
       ]
     }
   };
+
   const token = jwt.sign(payload, PRIVATE_KEY, { algorithm: 'RS256' });
   return `https://pay.google.com/gp/v/save/${token}`;
 }
-
 async function getGoogleAccessToken() {
   const now = Math.floor(Date.now() / 1000);
   const assertion = jwt.sign(
