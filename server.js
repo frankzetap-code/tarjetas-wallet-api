@@ -8,13 +8,40 @@ import { createClient } from '@supabase/supabase-js';
 const app = express();
 app.use(cors());
 app.use(express.json());
+app.use((req, _res, next) => { req.body ??= {}; next(); });
+app.set('trust proxy', 1);
+
+// Sin estas variables el servidor no debe arrancar.
+for (const k of ['JWT_SECRET', 'SUPER_ADMIN_USER', 'SUPER_ADMIN_PASS', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']) {
+  if (!process.env[k]) throw new Error(`Falta la variable ${k}`);
+}
+
+// Freno simple contra adivinar contraseñas y PIN (se reinicia con el servidor).
+const attempts = new Map();
+function limit(max, minutes, keyOf = (req) => req.ip) {
+  return (req, res, next) => {
+    const key = `${req.path}|${keyOf(req)}`;
+    const now = Date.now();
+    const a = attempts.get(key);
+    const e = a && a.until > now ? a : { n: 0, until: now + minutes * 60000 };
+    if (e.n >= max) return res.status(429).json({ error: 'Demasiados intentos, espera unos minutos' });
+    e.n += 1;
+    attempts.set(key, e);
+    // Los intentos correctos no cuentan (salvo en el registro público).
+    res.on('finish', () => { if (res.statusCode < 400 && !req.path.startsWith('/api/public')) e.n -= 1; });
+    next();
+  };
+}
+// Nunca enviar al navegador el hash ni el PIN.
+const safeBiz = ({ password_hash, staff_pin, ...rest }) => rest;
+const objectIdFor = (cardId) => `${ISSUER_ID}.${cardId.replace(/-/g, '')}`;
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-const JWT_SECRET = process.env.JWT_SECRET || 'cambia-esto-en-render';
+const JWT_SECRET = process.env.JWT_SECRET;
 const ISSUER_ID = process.env.GOOGLE_ISSUER_ID;
 const SA_EMAIL = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || process.env.GOOGLE_CLIENT_EMAIL;
 const PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n').trim();
@@ -146,7 +173,7 @@ function signWalletSaveUrl(classId, objectId, card, biz) {
   };
 
   if (biz.lat && biz.lng) {
-    loyaltyObject.locations = [{ latitude: Number(biz.lat), longitude: Number(biz.lng) }];
+    loyaltyObject.merchantLocations = [{ latitude: Number(biz.lat), longitude: Number(biz.lng) }];
   }
 
   const payload = {
@@ -182,7 +209,7 @@ async function patchWalletObject(objectId, patchBody) {
 }
 
 // ---------- 1. LOGIN SUPER ADMIN ----------
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', limit(8, 15), (req, res) => {
   const { username, password } = req.body;
   if (
     username === process.env.SUPER_ADMIN_USER &&
@@ -198,12 +225,14 @@ app.post('/api/admin/login', (req, res) => {
 app.get('/api/admin/businesses', requireAuth('admin'), async (_req, res) => {
   const { data, error } = await supabase.from('businesses').select('*');
   if (error) return res.status(500).json({ error: error.message });
-  res.json(data);
+  res.json(data.map(safeBiz));
 });
 
 app.post('/api/admin/businesses', requireAuth('admin'), async (req, res) => {
   const { name, slug, owner_email, password, plan, price_pen, reward, staff_pin } = req.body;
-  const password_hash = await bcrypt.hash(password || '123456', 10);
+  if (String(password || '').length < 8) return res.status(400).json({ error: 'Contraseña: mínimo 8 caracteres' });
+  if (!/^\d{4,8}$/.test(staff_pin || '')) return res.status(400).json({ error: 'PIN de caja: 4 a 8 dígitos' });
+  const password_hash = await bcrypt.hash(password, 10);
   const { data, error } = await supabase
     .from('businesses')
     .insert({
@@ -214,12 +243,12 @@ app.post('/api/admin/businesses', requireAuth('admin'), async (req, res) => {
       plan: plan || 'basico',
       price_pen: price_pen || 49,
       reward: reward || '1 Producto Gratis',
-      staff_pin: staff_pin || '1234'
+      staff_pin
     })
     .select()
     .single();
   if (error) return res.status(500).json({ error: error.message });
-  res.json(data);
+  res.json(safeBiz(data));
 });
 
 app.patch('/api/admin/businesses/:id', requireAuth('admin'), async (req, res) => {
@@ -231,12 +260,12 @@ app.patch('/api/admin/businesses/:id', requireAuth('admin'), async (req, res) =>
     .select()
     .single();
   if (error) return res.status(500).json({ error: error.message });
-  res.json(data);
+  res.json(safeBiz(data));
 });
 
 // ---------- 2. LOGIN NEGOCIO ----------
-app.post('/api/biz/login', async (req, res) => {
-  const { email, password } = req.body;
+app.post('/api/biz/login', limit(10, 15), async (req, res) => {
+  const { email, password = '' } = req.body;
   const { data: biz } = await supabase
     .from('businesses')
     .select('*')
@@ -252,7 +281,7 @@ app.post('/api/biz/login', async (req, res) => {
 });
 
 // ---------- 3. ALTA DE CLIENTE POR QR + GOOGLE WALLET ----------
-app.post('/api/public/join/:slug', async (req, res) => {
+app.post('/api/public/join/:slug', limit(20, 15), async (req, res) => {
   try {
     const { customer_name } = req.body;
     const { data: biz } = await supabase
@@ -283,69 +312,86 @@ app.post('/api/public/join/:slug', async (req, res) => {
 });
 
 // ---------- 4. QR DE VISITA (CON PIN DE CAJA ANTI-FRAUDE) ----------
-app.post('/api/biz/stamp', requireAuth('biz'), async (req, res) => {
+const GOAL = 10;
+const pinLimit = limit(8, 15, (req) => req.user.bizId);
+
+async function checkPin(req, res) {
+  const { data: biz } = await supabase.from('businesses').select('*').eq('id', req.user.bizId).single();
+  if (!biz || !biz.staff_pin || biz.staff_pin !== req.body.staff_pin) {
+    res.status(403).json({ error: 'PIN de caja incorrecto' });
+    return null;
+  }
+  return biz;
+}
+
+async function findCard(cardId, bizId) {
+  const { data } = await supabase.from('cards').select('*').eq('id', cardId).eq('business_id', bizId).single();
+  return data;
+}
+
+// Cambia los sellos solo si nadie los cambió mientras tanto (evita el doble toque).
+async function setStamps(card, value) {
+  const { data, error } = await supabase.from('cards').update({ stamps: value })
+    .eq('id', card.id).eq('stamps', card.stamps).select();
+  if (error) throw new Error(error.message);
+  return data.length === 1;
+}
+
+// Si Wallet falla (p. ej. el cliente no guardó el pase), el sello igual queda registrado.
+async function syncWallet(cardId, stamps) {
   try {
-    const { card_id, staff_pin } = req.body;
-    const { data: biz } = await supabase
-      .from('businesses')
-      .select('*')
-      .eq('id', req.user.bizId)
-      .single();
-    if (!biz || biz.staff_pin !== staff_pin) {
-      return res.status(403).json({ error: 'PIN de caja incorrecto' });
-    }
+    await patchWalletObject(objectIdFor(cardId), {
+      loyaltyPoints: { balance: { int: stamps }, label: 'Sellos' },
+      notifyPreference: 'NOTIFY_ON_UPDATE'
+    });
+    return true;
+  } catch (err) {
+    console.error('Wallet:', err.message);
+    return false;
+  }
+}
 
-    const { data: card } = await supabase
-      .from('cards')
-      .select('*')
-      .eq('id', card_id)
-      .eq('business_id', biz.id)
-      .single();
+app.post('/api/biz/stamp', requireAuth('biz'), pinLimit, async (req, res) => {
+  try {
+    const biz = await checkPin(req, res);
+    if (!biz) return;
+    const card = await findCard(req.body.card_id, biz.id);
     if (!card) return res.status(404).json({ error: 'Tarjeta no encontrada' });
+    if (card.stamps >= GOAL) return res.status(409).json({ error: 'Tarjeta llena: canjea el premio' });
 
-    const newStamps = (card.stamps || 0) + 1;
-    const tokenUsed = crypto.randomBytes(8).toString('hex');
+    const newStamps = card.stamps + 1;
+    if (!(await setStamps(card, newStamps))) return res.status(409).json({ error: 'La tarjeta cambió, revisa e intenta de nuevo' });
 
-    await supabase.from('cards').update({ stamps: newStamps }).eq('id', card.id);
-    await supabase.from('visits').insert({
+    const { error } = await supabase.from('visits').insert({
       business_id: biz.id,
       card_id: card.id,
-      token_used: tokenUsed
+      token_used: crypto.randomBytes(8).toString('hex')
     });
+    if (error) console.error('Visita no registrada:', error.message);
 
-    const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
-    await patchWalletObject(objectId, {
-      loyaltyPoints: { balance: { int: newStamps }, label: 'Sellos' }
-    });
-
-    res.json({ ok: true, stamps: newStamps, rewardReady: newStamps >= 10 });
+    const wallet = await syncWallet(card.id, newStamps);
+    res.json({ ok: true, stamps: newStamps, rewardReady: newStamps >= GOAL, wallet });
   } catch (err) {
     console.error('Error stamp:', err);
-    res.status(500).json({ error: err.message || 'Error sumando sello' });
+    res.status(500).json({ error: 'Error sumando sello' });
   }
 });
 
-// Canjear premio (resetea a 0)
-app.post('/api/biz/redeem', requireAuth('biz'), async (req, res) => {
+// Canjear premio: pide PIN y la tarjeta completa
+app.post('/api/biz/redeem', requireAuth('biz'), pinLimit, async (req, res) => {
   try {
-    const { card_id } = req.body;
-    const { data: card } = await supabase
-      .from('cards')
-      .update({ stamps: 0 })
-      .eq('id', card_id)
-      .eq('business_id', req.user.bizId)
-      .select()
-      .single();
+    const biz = await checkPin(req, res);
+    if (!biz) return;
+    const card = await findCard(req.body.card_id, biz.id);
     if (!card) return res.status(404).json({ error: 'Tarjeta no encontrada' });
+    if (card.stamps < GOAL) return res.status(409).json({ error: `Aún le faltan ${GOAL - card.stamps} sellos` });
+    if (!(await setStamps(card, 0))) return res.status(409).json({ error: 'La tarjeta cambió, revisa e intenta de nuevo' });
 
-    const objectId = `${ISSUER_ID}.${card.id.replace(/-/g, '')}`;
-    await patchWalletObject(objectId, {
-      loyaltyPoints: { balance: { int: 0 }, label: 'Sellos' }
-    });
-    res.json({ ok: true, stamps: 0 });
+    const wallet = await syncWallet(card.id, 0);
+    res.json({ ok: true, stamps: 0, wallet });
   } catch (err) {
     console.error('Error redeem:', err);
-    res.status(500).json({ error: err.message || 'Error canjeando premio' });
+    res.status(500).json({ error: 'Error canjeando premio' });
   }
 });
 
@@ -392,20 +438,20 @@ app.post('/api/biz/promotions', requireAuth('biz'), async (req, res) => {
 
     let notified = 0;
     const skipped = [];
+    const accessToken = await getGoogleAccessToken();
 
     for (const c of cards || []) {
-      const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
       try {
-        await patchWalletObject(objectId, {
-          messages: [messageObj]
+        const r = await fetch(`https://walletobjects.googleapis.com/walletobjects/v1/loyaltyObject/${encodeURIComponent(objectIdFor(c.id))}/addMessage`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: messageObj })
         });
+        if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
         notified += 1;
       } catch (err) {
-        if (String(err.message || '').includes('404')) {
-          skipped.push(c.id);
-          continue;
-        }
-        throw err;
+        console.error('Promo no enviada:', c.id, err.message);
+        skipped.push(c.id);
       }
     }
 
@@ -440,7 +486,7 @@ app.patch('/api/biz/location', requireAuth('biz'), async (req, res) => {
       const objectId = `${ISSUER_ID}.${c.id.replace(/-/g, '')}`;
       try {
         await patchWalletObject(objectId, {
-          locations: [{ latitude: Number(lat), longitude: Number(lng) }]
+          merchantLocations: [{ latitude: Number(lat), longitude: Number(lng) }]
         });
         updated += 1;
       } catch (err) {
@@ -451,11 +497,13 @@ app.patch('/api/biz/location', requireAuth('biz'), async (req, res) => {
         throw err;
       }
     }
-    res.json({ ok: true, business: data, updated, skipped });
+    res.json({ ok: true, business: safeBiz(data), updated, skipped });
   } catch (err) {
     console.error('Error location:', err);
     res.status(500).json({ error: err.message || 'Error actualizando ubicación' });
   }
 });
+
+app.listen(process.env.PORT || 3000, () => console.log('Racha API lista'));
 
 app.listen(process.env.PORT || 3000, () => console.log('Racha API lista'));
