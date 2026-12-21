@@ -120,21 +120,6 @@ async function ensureLoyaltyClass(classId, biz) {
   }
 }
 
-  const createRes = await fetch('https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
-
-  if (!createRes.ok) {
-    const errText = await createRes.text();
-    throw new Error(`Error creando loyaltyClass: ${errText}`);
-  }
-}
-
 function signWalletSaveUrl(classId, objectId, card, biz) {
   if (!SA_EMAIL || !PRIVATE_KEY || !ISSUER_ID) {
     throw new Error('Faltan credenciales de Google Wallet en Render');
