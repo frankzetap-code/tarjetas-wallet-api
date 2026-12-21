@@ -79,6 +79,11 @@ async function ensureLoyaltyClass(classId, biz) {
   });
   if (check.ok) return;
 
+  const logoUrl =
+    process.env.WALLET_LOGO_URL ||
+    biz.logo_url ||
+    'https://sechdigital.netlify.app/logo.png';
+
   const body = {
     id: classId,
     issuerName: biz.name || 'Racha SaaS',
@@ -89,8 +94,31 @@ async function ensureLoyaltyClass(classId, biz) {
     localizedProgramName: {
       defaultValue: { language: 'es-419', value: biz.name || 'Tarjeta de Fidelidad' }
     },
+    programLogo: {
+      sourceUri: {
+        uri: logoUrl
+      },
+      contentDescription: {
+        defaultValue: { language: 'es-419', value: biz.name || 'Logo' }
+      }
+    },
     reviewStatus: 'UNDER_REVIEW'
   };
+
+  const createRes = await fetch('https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+
+  if (!createRes.ok) {
+    const errText = await createRes.text();
+    throw new Error(`Error creando loyaltyClass: ${errText}`);
+  }
+}
 
   const createRes = await fetch('https://walletobjects.googleapis.com/walletobjects/v1/loyaltyClass', {
     method: 'POST',
