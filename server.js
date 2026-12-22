@@ -505,5 +505,3 @@ app.patch('/api/biz/location', requireAuth('biz'), async (req, res) => {
 });
 
 app.listen(process.env.PORT || 3000, () => console.log('Racha API lista'));
-
-app.listen(process.env.PORT || 3000, () => console.log('Racha API lista'));
